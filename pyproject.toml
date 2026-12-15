@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lsyflaskplugin-cas"
+version = "1.0.0"
+description = "CAS single sign-on, single logout and delegated JSON APIs for Flask"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["Flask>=2.3", "Flask-Login>=0.6", "requests>=2.25"]
+
+[project.urls]
+Repository = "https://github.com/9kl/lsyflaskplugin_cas"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["lsyflaskplugin_cas*"]
