@@ -5,12 +5,19 @@ import pytest
 from flask import Flask, g
 from flask_login import LoginManager, current_user
 
-from lsyflaskplugin_cas import CasPlugin, delegable, delegation
+from lsyflaskplugin_cas import CasPlugin, delegation
 
 
-def test_unprotected_views_are_ineligible():
-    with pytest.raises(ValueError):
-        delegable(lambda: None)
+@pytest.mark.parametrize("policy", [
+    None, {}, "view", {"mode": "admin", "module": "items", "actions": ("edit",)},
+    {"mode": "logined", "module": "items", "actions": ("view",)},
+    {"mode": "permission", "actions": ("view",)},
+    {"mode": "permission", "module": "items", "actions": ()},
+    {"mode": "permission", "module": "items", "actions": "view"},
+    {"mode": "permission", "module": "items", "actions": ("",)},
+])
+def test_unprotected_views_are_ineligible(policy):
+    assert not delegation.has_business_permission(SimpleNamespace(__auth_policy__=policy))
 
 
 @pytest.mark.parametrize("action", ["view", "add", "edit", "delete", "export", "custom"])
@@ -49,16 +56,23 @@ def test_delegation_requires_both_grants(monkeypatch, action):
         return checked
 
     @app.post("/api/items/apply")
-    @delegable
     @check
     def apply():
         executed.append((current_user.get_login_name(), g.cas_source))
         return {"ok": True}
 
     @app.post("/api/items/private")
-    @check
     def private():
         raise AssertionError
+
+    for mode in ("logined", "admin"):
+        def restricted():
+            raise AssertionError("restricted route ran")
+        restricted.__auth_policy__ = {"mode": mode, "module": "items", "actions": ("view",)}
+        app.add_url_rule("/api/items/" + mode, mode, restricted, methods=["POST"])
+
+    for namespace in ("sys", "sae", "sso", "internal", "license"):
+        app.add_url_rule("/api/" + namespace + "/apply", namespace, apply, methods=["POST"])
 
     client = app.test_client()
 
@@ -67,7 +81,10 @@ def test_delegation_requires_both_grants(monkeypatch, action):
                            json={"body": {"source": "fake"}, **fields}).status_code
 
     assert call("items/private") == 403
-    assert call("sys/users") == 403
+    assert call("items/logined") == 403
+    assert call("items/admin") == 403
+    for namespace in ("sys", "sae", "sso", "internal", "license"):
+        assert call(namespace + "/apply") == 403
     assert call("delegate/other/api/items/apply") == 403
     assert call(access_token="local") == 400
     assert not redeemed

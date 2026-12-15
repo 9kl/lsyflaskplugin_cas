@@ -13,13 +13,15 @@ API_PATH = re.compile(r"/api/(?!internal/|delegate/|sso/|sae/|sys/|license/)[a-z
 AUTH_SCHEME = "CAS-Delegate "
 
 
-def delegable(view):
-    """Opt a protected business handler into delegation. This grants no access by itself."""
-    policy = getattr(view, "__auth_policy__", {})
-    if policy.get("mode") != "permission" or not policy.get("module") or not policy.get("actions"):
-        raise ValueError("Place @delegable above a module/action permission decorator")
-    view.__cas_delegable__ = True
-    return view
+def has_business_permission(view):
+    """Only handlers protected by the host application's module/action checks qualify."""
+    policy = getattr(view, "__auth_policy__", None)
+    if not isinstance(policy, dict) or policy.get("mode") != "permission":
+        return False
+    module, actions = policy.get("module"), policy.get("actions")
+    return (isinstance(module, str) and bool(module.strip())
+            and isinstance(actions, (tuple, list)) and bool(actions)
+            and all(isinstance(a, str) and a.strip() for a in actions))
 
 
 class DelegationError(Exception):
@@ -180,11 +182,7 @@ def register_delegation(app, hook):
             config = _config()
             target = config.get("audience")
             view = app.view_functions.get(request.endpoint)
-            policy = getattr(view, "__auth_policy__", {})
-            if (not target or not API_PATH.fullmatch(request.path)
-                    or not getattr(view, "__cas_delegable__", False)
-                    or policy.get("mode") != "permission" or not policy.get("module")
-                    or not policy.get("actions")):
+            if not target or not API_PATH.fullmatch(request.path) or not has_business_permission(view):
                 raise DelegationError(403, "该接口未开放委托访问")
             _, digest = _payload()
             identity = _cas("redeem", target, ticket=authorization[len(AUTH_SCHEME):],

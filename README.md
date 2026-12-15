@@ -54,13 +54,10 @@ Redis 会话键应有过期时间。令牌轮换时在同一事务内调用
 
 目标服务在 `get_delegated_user` 中返回已检查状态的本地用户。
 用户加载器应优先读取当前请求的 `g.cas_user`，不可为此用户新建持久登录会话。
-在业务权限装饰器上方添加 `@delegable`，仅显式标记的接口接受委托。
+从 2.0 起只需保留业务系统原有的模块和操作权限装饰器。升级时删除旧版的委托装饰器及其导入，并复核 CAS 中已有的授权路径。
 
 ```python
-from lsyflaskplugin_cas import delegable
-
 @app.post("/api/items/update")
-@delegable
 @require_permission("items", "edit")
 def update():
     return update_authorized_item()
@@ -68,7 +65,8 @@ def update():
 
 业务方实现的 `require_permission` 必须执行用户和数据范围校验，且在包装函数上声明
 `__auth_policy__ = {"mode": "permission", "module": "items", "actions": ("edit",)}`。
-标记只说明接口可以受理委托，认证中心仍需逐个授权来源、目标和精确路径。
+认证中心必须逐个授权来源应用、目标应用和精确路径。只要求登录、要求管理员身份、缺少权限信息的接口和保留的系统路径均不接受委托。
+业务权限声明必须与实际执行的操作一致。授权新路径前请检查目标端的功能与数据权限。
 发起方使用 `POST /api/delegate/<target>/api/items/update`，只支持无查询参数的 JSON。
 接收方核销一次性票据后执行原有业务权限检查。禁止二次转委托。
 
