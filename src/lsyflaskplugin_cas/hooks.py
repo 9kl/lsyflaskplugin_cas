@@ -1,45 +1,44 @@
 # -*- coding: utf-8 -*-
 
-from abc import ABCMeta, abstractmethod
+from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional
 
 from flask import current_app
 
+from .identity import CasIdentity
 
-class CasPluginHooks(metaclass=ABCMeta):
+
+class CasPluginHooks(ABC):
     """CAS 客户端及外部认证源钩子基类"""
 
     @abstractmethod
-    def get_access_token(self, login_name: str) -> Optional[str]:
-        """
-        获取访问令牌
-
-        :param login_name: 用户登录名
-        :return: 访问令牌
-        """
-        pass
+    def get_access_token_from_identity(self, identity: CasIdentity) -> Optional[str]:
+        """按 identity.user_id 查找已启用的业务人员。拒绝访问时返回 None。"""
+        raise NotImplementedError
 
     def can_delegate(self, user) -> bool:
         """The source application must explicitly permit this local session."""
         return False
 
-    def get_delegated_user(self, login_name: str):
+    def get_delegated_user_from_identity(self, identity: CasIdentity):
         """Build a request-only identity with the destination's own permissions."""
         return None
 
     def on_ticket_validated(
         self,
         ticket: str,
-        login_name: str,
+        identity: CasIdentity,
         access_token: str,
-        attributes: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """CAS 3.0 票据校验并签发业务令牌后的可选回调（用于记录 ST 映射以支持 SLO）。"""
-        return None
+        """配置 redis_connection 时，自动绑定 SLO 和委托凭证。"""
+        if current_app.extensions["cas_manager"].redis_connection is not None:
+            from .bindings import bind_session
+            bind_session(ticket, identity, access_token)
 
     def on_cas_logout(self, ticket: str) -> None:
         """CAS 3.0 单点登出（SLO）反向通道通知回调。"""
-        return None
+        from .bindings import logout_ticket
+        logout_ticket(ticket)
 
     # ---- 可选：供 CAS external_http 外部认证源调用的 3 个钩子 ----
     def verify_credentials(self, username: str, password: str, client_ip: str = "") -> Dict[str, Any]:

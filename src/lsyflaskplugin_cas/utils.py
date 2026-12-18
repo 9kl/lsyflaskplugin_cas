@@ -11,6 +11,19 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 _DOCTYPE_RE = re.compile(r"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
+def credential_base_url(value: str) -> str:
+    """Allow application secrets over HTTPS, or HTTP on the loopback interface."""
+    if not isinstance(value, str) or not value.isprintable() or "\\" in value:
+        raise ValueError("Invalid CAS service address")
+    url = urlsplit(value)
+    loopback = url.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (not url.hostname or url.username is not None or url.password is not None
+            or url.query or url.fragment or url.port == 0
+            or not (url.scheme == "https" or (loopback and url.scheme == "http"))):
+        raise ValueError("Invalid CAS service address")
+    return value.rstrip("/")
+
+
 def build_url(base_url: str, params: Dict[str, str]) -> str:
     """构建带有查询参数的 URL，保留原有查询参数并覆盖同名参数。"""
     parts = urlsplit(base_url)

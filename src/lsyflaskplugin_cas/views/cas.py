@@ -10,12 +10,12 @@ from typing import Any, Dict, Optional
 from urllib.parse import unquote
 
 import requests
-from flask import current_app, redirect, request, url_for
+from flask import Blueprint, current_app, jsonify, redirect, request, url_for
 from werkzeug.exceptions import InternalServerError
 
 from lsyflaskplugin_cas.hooks import CasPluginHooks, get_hook
-from lsyflaskplugin_cas.utils import add_url_params, build_url, extract_slo_ticket, strip_query_param
-from flask import Blueprint, jsonify
+from lsyflaskplugin_cas.identity import CasIdentity
+from lsyflaskplugin_cas.utils import add_url_params, build_url, credential_base_url, extract_slo_ticket, strip_query_param
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +24,12 @@ bp = Blueprint("cas", __name__)
 CAS_LOGIN_ROUTE = "/cas/login"
 CAS_LOGOUT_ROUTE = "/cas/logout"
 CAS_VALIDATE_P3_ROUTE = "/cas/p3/serviceValidate"
-CAS_VALIDATE_V2_ROUTE = "/cas/serviceValidate"
 CAS_AUTHORIZED_ROUTE = "/cas/authorized"
 DEFAULT_VALIDATE_TIMEOUT = 10.0
+
+
+class ValidationUnavailable(Exception):
+    """A failed upstream request must not trigger a fresh login loop."""
 
 
 def _get_cas_public_base() -> str:
@@ -36,13 +39,6 @@ def _get_cas_public_base() -> str:
 def _get_cas_internal_base() -> str:
     internal = str(current_app.config.get("CAS_SERVER_INTERNAL_URL") or "").strip().rstrip("/")
     return internal or _get_cas_public_base()
-
-
-def _get_validate_route() -> str:
-    protocol = str(current_app.config.get("CAS_PROTOCOL_VERSION") or "p3").strip().lower()
-    if protocol in {"v2", "2", "2.0"}:
-        return CAS_VALIDATE_V2_ROUTE
-    return CAS_VALIDATE_P3_ROUTE
 
 
 def _external_callback_base(sys_name: str) -> str:
@@ -65,7 +61,8 @@ def _handle_slo_post():
         hook.on_cas_logout(ticket)
         logger.info("CAS SLO 注销处理完成")
     except Exception:
-        logger.exception("CAS SLO 钩子处理异常")
+        logger.error("CAS SLO 钩子处理异常")
+        return "单点退出处理失败", 503
     return "ok", 200
 
 
@@ -118,6 +115,8 @@ def cas_callback(sys):
     from lsyflaskplugin_cas.delegation import validate_login, DelegationError
     try:
         cas_user = validate_login(sys, ticket, service_url)
+    except ValidationUnavailable:
+        return "CAS 验票服务暂不可用", 503
     except DelegationError as exc:
         return str(exc), exc.status
     if not cas_user or not cas_user.get("username"):
@@ -131,14 +130,18 @@ def cas_callback(sys):
     ]
 
     hook: CasPluginHooks = get_hook()
-    access_token = hook.get_access_token(user_name)
+    try:
+        identity = CasIdentity.from_cas(user_name, cas_user.get("attributes"))
+    except ValueError:
+        return "CAS 身份无效", 401
+    access_token = hook.get_access_token_from_identity(identity)
     if not access_token:
-        return "无权访问目标系统", 401
+        return "无权访问目标系统", 403
 
     try:
-        hook.on_ticket_validated(ticket, user_name, access_token, cas_user.get("attributes"))
+        hook.on_ticket_validated(ticket, identity, access_token)
     except Exception:
-        logger.exception("CAS on_ticket_validated 钩子执行失败: user=%s", user_name)
+        logger.error("CAS on_ticket_validated 钩子执行失败")
         return "登录会话关联失败", 503
 
     params = {"token": access_token}
@@ -169,23 +172,16 @@ def _parse_cas_json_response(payload: Any) -> Optional[Dict[str, Any]]:
         return None
     failure = svc_resp.get("authenticationFailure")
     if failure is not None:
-        if isinstance(failure, dict):
-            logger.warning(
-                "CAS 票据校验失败: code=%s, description=%s",
-                failure.get("code"),
-                failure.get("description"),
-            )
-        else:
-            logger.warning("CAS 票据校验失败: %s", failure)
+        logger.warning("CAS 票据校验失败")
         return None
     success = svc_resp.get("authenticationSuccess")
     if not isinstance(success, dict):
         return None
-    username = str(success.get("user") or "").strip()
-    if not username:
+    username = success.get("user")
+    if not isinstance(username, str) or not username.strip():
         return None
     return {
-        "username": username,
+        "username": username.strip(),
         "attributes": _flatten_cas_attributes(success.get("attributes")),
     }
 
@@ -195,7 +191,7 @@ def _parse_cas_xml_response(xml_text: str) -> Optional[Dict[str, Any]]:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         logger.warning("CAS 票据校验返回非法的 XML 内容")
-        return None
+        raise ValidationUnavailable from None
 
     def _local(tag: str) -> str:
         return tag.split("}", 1)[-1] if "}" in tag else tag
@@ -203,11 +199,7 @@ def _parse_cas_xml_response(xml_text: str) -> Optional[Dict[str, Any]]:
     for child in root:
         local = _local(child.tag)
         if local == "authenticationFailure":
-            logger.warning(
-                "CAS 票据校验失败: code=%s, description=%s",
-                child.attrib.get("code"),
-                (child.text or "").strip(),
-            )
+            logger.warning("CAS 票据校验失败")
             return None
         if local == "authenticationSuccess":
             username = ""
@@ -237,18 +229,20 @@ def validate_ticket(ticket: str, cas_callback_url: str) -> Optional[Dict[str, An
         "service": cas_callback_url,
         "format": "JSON",
     }
-    validate_url = build_url(f"{_get_cas_internal_base()}{_get_validate_route()}", params)
+    validate_url = build_url(f"{_get_cas_internal_base()}{CAS_VALIDATE_P3_ROUTE}", params)
     timeout = float(current_app.config.get("CAS_VALIDATE_TIMEOUT") or DEFAULT_VALIDATE_TIMEOUT)
 
     try:
         response = requests.get(validate_url, timeout=timeout, allow_redirects=False)
     except requests.RequestException as exc:
         logger.error("CAS validation failed (%s)", type(exc).__name__)
-        return None
+        raise ValidationUnavailable from None
 
     if response.status_code != 200:
         logger.warning("CAS validation HTTP %s", response.status_code)
-        return None
+        if response.status_code in (400, 401, 403):
+            return None
+        raise ValidationUnavailable
 
     content_type = (response.headers.get("Content-Type") or "").lower()
     body_text = (response.text or "").strip()
@@ -257,13 +251,13 @@ def validate_ticket(ticket: str, cas_callback_url: str) -> Optional[Dict[str, An
             return _parse_cas_json_response(response.json())
         except ValueError:
             logger.warning("CAS 校验接口返回非法的 JSON 内容")
-            return None
+            raise ValidationUnavailable from None
 
     if "xml" in content_type or body_text.startswith("<"):
         return _parse_cas_xml_response(body_text)
 
-    logger.warning("CAS 校验接口返回未识别的响应格式: content_type=%s", content_type)
-    return None
+    logger.warning("CAS 校验接口返回未识别的响应格式")
+    raise ValidationUnavailable
 
 
 @bp.route("/authorized", methods=["POST", "GET"])
@@ -274,13 +268,13 @@ def validate_authorized():
         "app_id": current_app.config.get("CAS_APP_KEY", ""),
         "app_secret": current_app.config.get("CAS_APP_SECRET", ""),
     }
-    validate_url = f"{_get_cas_internal_base()}{CAS_AUTHORIZED_ROUTE}"
+    validate_url = credential_base_url(_get_cas_internal_base()) + CAS_AUTHORIZED_ROUTE
     timeout = float(current_app.config.get("CAS_VALIDATE_TIMEOUT") or DEFAULT_VALIDATE_TIMEOUT)
     try:
         response = requests.post(validate_url, json=params, timeout=timeout, allow_redirects=False)
     except requests.RequestException as exc:
-        logger.error("请求 CAS 授权校验接口失败: url=%s, error=%s", validate_url, exc)
-        raise InternalServerError()
+        logger.error("请求 CAS 授权校验接口失败 (%s)", type(exc).__name__)
+        raise InternalServerError() from None
     if response.status_code in {200, 403}:
         return jsonify(code=200, data=response.json(), message="success", error=False)
     raise InternalServerError()

@@ -30,10 +30,12 @@ def test_delegation_requires_both_grants(monkeypatch, action):
     login = LoginManager(app)
     login.request_loader(lambda req: getattr(g, "cas_user", None))
     user = SimpleNamespace(is_authenticated=True, is_active=True, get_login_name=lambda: "alice")
-    hook = SimpleNamespace(get_delegated_user=lambda name: user if name == "alice" else None)
+    user.get_cas_user_id = lambda: "uid"
+    hook = SimpleNamespace(get_access_token_from_identity=lambda _: None,
+                           get_delegated_user_from_identity=lambda identity: user)
     CasPlugin(app, hook)
     allowed = set()
-    identity = {"source": "caller", "target": "recipient", "username": "alice"}
+    identity = {"source": "caller", "target": "recipient", "username": "alice", "userId": "uid"}
     redeemed = []
     executed = []
 
@@ -91,9 +93,10 @@ def test_delegation_requires_both_grants(monkeypatch, action):
     assert call() == 403
     allowed.add(action)
     assert call(ticket="DT-denied") == 403
-    identity["username"] = "missing"
+    identity["userId"] = "recreated"
     assert call() == 403
-    identity["username"] = "alice"
+    identity["userId"] = "uid"
+    identity["username"] = "renamed"
     identity["target"] = "different"
     assert call() == 403
     identity["target"] = "recipient"

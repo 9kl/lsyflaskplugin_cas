@@ -15,20 +15,20 @@ def _slo_key(ticket):
     return "cas:slo:v2:" + hashlib.sha256(ticket.encode()).hexdigest()
 
 
-def bind_session(ticket, login_name, token, attributes):
-    attrs = attributes or {}
+def bind_session(ticket, identity, token):
+    attrs = identity.attributes
     # Both keys expire with the actual session. Redis hashes cannot be read as
     # JSON tokens by the legacy GET-based authentication loader.
     linked = _redis().eval("""
         local ttl = redis.call('TTL', KEYS[1])
         if ttl <= 0 then return 0 end
         local link = 'cas:link:' .. redis.sha1hex(KEYS[1])
-        redis.call('HMSET', link, 'slo', KEYS[2], 'user', ARGV[1], 'source', ARGV[2], 'grant', ARGV[3])
+        redis.call('HMSET', link, 'slo', KEYS[2], 'uid', ARGV[1], 'source', ARGV[2], 'grant', ARGV[3])
         redis.call('EXPIRE', link, ttl)
         redis.call('HSET', KEYS[2], 'token', KEYS[1])
         redis.call('EXPIRE', KEYS[2], ttl)
         return 1
-    """, 2, token, _slo_key(ticket), login_name, attrs.get("delegationSource", ""),
+    """, 2, token, _slo_key(ticket), identity.user_id, attrs.get("delegationSource", ""),
         attrs.get("delegationGrant", ""))
     if not linked:
         raise RuntimeError("CAS session expired before binding")
@@ -42,9 +42,9 @@ def get_binding(token):
         local link = 'cas:link:' .. redis.sha1hex(KEYS[1])
         local slo = redis.call('HGET', link, 'slo')
         if not slo or redis.call('HGET', slo, 'token') ~= KEYS[1] then return nil end
-        return redis.call('HMGET', link, 'user', 'source', 'grant')
+        return redis.call('HMGET', link, 'uid', 'source', 'grant')
     """, 1, token)
-    if result:
+    if result and result[0]:
         return tuple(v.decode() if isinstance(v, bytes) else v for v in result)
     return None
 
@@ -55,7 +55,7 @@ ROTATE_LINK = """
 local function rotate_link(old, new, ttl)
     local link = 'cas:link:' .. redis.sha1hex(old)
     local slo = redis.call('HGET', link, 'slo')
-    if not slo then return end
+    if not slo or not redis.call('HGET', link, 'uid') then error('CAS session missing') end
     if redis.call('HGET', slo, 'token') ~= old then error('CAS session revoked') end
     local next_link = 'cas:link:' .. redis.sha1hex(new)
     redis.call('RENAME', link, next_link)

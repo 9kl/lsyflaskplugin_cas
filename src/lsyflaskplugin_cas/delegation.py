@@ -1,13 +1,14 @@
 """CAS back-channel delegation. Only an authenticated local session can start a hop."""
 import hashlib
 import re
-from urllib.parse import urlsplit
 
 import requests
 from flask import Blueprint, Response, current_app, g, request
 from flask_login import current_user
 
 from .bindings import get_binding
+from .identity import CasIdentity
+from .utils import credential_base_url
 
 API_PATH = re.compile(r"/api/(?!internal/|delegate/|sso/|sae/|sys/|license/)[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)+")
 AUTH_SCHEME = "CAS-Delegate "
@@ -39,13 +40,10 @@ def _config():
 
 
 def _base(value):
-    # Never send application credentials to a URL supplied by the caller.
-    url = urlsplit(value or "")
-    local = url.hostname in {"localhost", "127.0.0.1", "::1"}
-    if (not url.hostname or url.username or url.password or url.query or url.fragment
-            or not (url.scheme == "https" or (local and url.scheme == "http"))):
-        raise DelegationError(503, "跨系统服务地址配置无效")
-    return value.rstrip("/")
+    try:
+        return credential_base_url(value)
+    except ValueError:
+        raise DelegationError(503, "跨系统服务地址配置无效") from None
 
 
 def _cas(operation, code, **fields):
@@ -109,7 +107,7 @@ def _forward(hook, target, path):
     base = _base(url)
     data, digest = _payload()
     link = get_binding(getattr(g, "access_token", None))
-    if not link or link[0] != current_user.get_login_name() or not link[1] or not link[2]:
+    if not link or link[0] != _user_id(current_user) or not link[1] or not link[2]:
         raise DelegationError(403, "请从统一认证门户进入获授权的应用")
     if not hook.can_delegate(current_user):
         raise DelegationError(403, "来源用户已停用或被锁定")
@@ -133,6 +131,11 @@ def _forward(hook, target, path):
         raise DelegationError(502, "目标系统响应格式无效")
     return Response(upstream.content, status=upstream.status_code, mimetype="application/json",
                     headers={"Cache-Control": "no-store"})
+
+
+def _user_id(user):
+    getter = getattr(user, "get_cas_user_id", None)
+    return getter() if callable(getter) else None
 
 
 def register_delegation(app, hook):
@@ -187,10 +190,16 @@ def register_delegation(app, hook):
             _, digest = _payload()
             identity = _cas("redeem", target, ticket=authorization[len(AUTH_SCHEME):],
                             path=request.path, body_hash=digest)
-            if identity.get("target") != target or not identity.get("username") or not identity.get("source") or identity["source"] == target:
+            source = identity.get("source")
+            if (identity.get("target") != target or not identity.get("username")
+                    or not isinstance(source, str) or not source.strip() or source == target):
                 raise DelegationError(403, "委托身份无效")
-            user = hook.get_delegated_user(identity["username"])
-            if not user or not user.is_active or user.get_login_name() != identity["username"]:
+            try:
+                verified = CasIdentity.from_cas(identity["username"], identity)
+            except ValueError:
+                raise DelegationError(403, "委托身份缺少有效用户 ID") from None
+            user = hook.get_delegated_user_from_identity(verified)
+            if not user or not user.is_active or not user.is_authenticated or _user_id(user) != verified.user_id:
                 raise DelegationError(403, "用户无权访问目标系统")
             g.cas_user = user
             g.cas_source = identity["source"]
