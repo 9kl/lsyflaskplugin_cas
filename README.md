@@ -3,7 +3,7 @@
 适用于 Python 3.10+、Flask 2.3+ 和 lnwork_cas 1.4.1。插件负责 CAS 3.0 验票、目录查询、单点退出和单次跨系统委托。业务应用负责人员状态、角色、数据范围与业务会话。配套文档位于 CAS **开放平台 → Flask 插件接入**（`/ui/#/admin/open-platform?topic=flask`）。
 
 ```sh
-python -m pip install lsyflaskplugin-cas==3.0.0
+python -m pip install lsyflaskplugin-cas==3.1.0
 ```
 
 **3.0 是破坏性升级。** 先把本地人员唯一绑定到 CAS `userId`，再改造钩子和会话刷新，切换时撤销旧业务会话并重新登录。普通登录和委托统一按 ID 识别人员。移除 2.x 的用户名钩子与 CAS 2.0 验票。请勿通过同名账号自动绑定或授予管理员权限。
@@ -50,24 +50,34 @@ cas = CasPlugin(app, Hooks(), internal_url_prefix=None,
 
 `redis_factory()` 返回支持 Lua 脚本的 Redis 连接。签发时先以令牌原文为键写入带有效期的业务会话。默认 `on_ticket_validated(ticket, identity, access_token)` 关联 ST、用户 ID 和令牌。`POST /api/sso/cas/slo` 通过 `on_cas_logout(ticket)` 撤销关联令牌。限制通知来源并检查通知送达情况。
 
-临时令牌兑换及刷新时，先复核人员状态，使用新的随机令牌和正整数 TTL，在同一个 Lua 脚本中转移关联。下例中的令牌、序列化会话和 TTL 由应用生成。
+### 3.1 新增的 JSON 会话接口
+
+以下接口在 Flask 应用上下文中使用同一个 `redis_connection`。宿主生成不可预测的令牌，决定有效期、人员状态和业务权限。会话是包含 `cas_user_id` 字符串的字典。这个值来自已验票的 `identity.user_id`。只把需要的业务字段写入会话，委托凭证由插件单独维护。
 
 ```python
-from lsyflaskplugin_cas.bindings import ROTATE_LINK
+from secrets import token_urlsafe
+from lsyflaskplugin_cas import create_session, load_session, rotate_session, revoke_session
 
-rotate = ROTATE_LINK + """
-if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
-rotate_link(KEYS[1], KEYS[2], tonumber(ARGV[1]))
-redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[1])
-redis.call('DEL', KEYS[1])
-return 1
-"""
-if not redis_factory().eval(rotate, 2, old_token, new_token, ttl, session_json):
-    raise ValueError("会话已失效")
+# 在 get_access_token_from_identity 钩子内调用，返回后插件自动关联票据。
+def issue(person, identity):
+    token = token_urlsafe(32)
+    profile = dict(id=person.id, cas_user_id=identity.user_id,
+                   session_version=person.session_version, temporary=True)
+    return token if create_session(token, profile, ttl=120) else None
+
+# 只在换票接口接受临时令牌。由宿主查询当前有效人员并构造最新业务资料。
+def exchange(old_token, profile):
+    new_token = token_urlsafe(32)
+    if rotate_session(old_token, new_token, profile, ttl=86400,
+                      match_fields=("id", "session_version")):
+        return new_token
+    return None
 ```
 
-如需自定义会话索引，在上述脚本中同步更新。使用自定义存储实现 SLO 时同时实现两个钩子并处理刷新、过期、重复通知。未配置接收逻辑时，默认 SLO 回调返回 503。
+- `create_session` 只写入不存在的键。未完成票据关联前，`load_session(token)` 返回 `None`。认证加载器应拒绝普通业务请求中的临时令牌，再复核人员状态和权限版本。
+- `rotate_session` 同时校验新旧会话与 CAS 关联中的 `cas_user_id`。可用 `match_fields` 增加必须一致的顶层字段（字符串或绝对值小于 2⁵³ 的整数）。原令牌已使用、关联失效、字段不一致或新令牌已存在时返回 `False`。成功时原子替换令牌，同步更新委托关联和单点退出索引。有效期单位为秒。
+- `revoke_session(token)` 注销当前业务会话，重复注销返回 `False`。应用可另行发起 CAS 门户退出。Redis 服务异常由调用方处理。
+- 使用自定义索引的现有应用仍可使用 `lsyflaskplugin_cas.bindings.ROTATE_LINK` 在自己的 Lua 脚本中调用 `rotate_link(old, new, ttl)`。自定义存储应同时实现验票关联和退出钩子。
 
 ## 用户目录
 
